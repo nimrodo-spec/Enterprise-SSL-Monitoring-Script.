@@ -1,0 +1,138 @@
+# ==============================
+# CONFIGURATION
+# ==============================
+
+$Endpoints = @(
+    @{ Name="Main Website"; Host="yourdomain.com"; Port=443 },
+    @{ Name="API Server"; Host="api.yourdomain.com"; Port=443 },
+    @{ Name="Internal IIS"; Host="web01.internal.local"; Port=443 },
+    @{ Name="Domain Controller LDAPS"; Host="dc01.internal.local"; Port=636 },
+    @{ Name="Load Balancer"; Host="lb.internal.local"; Port=443 }
+)
+
+$DaysThreshold = 45
+$ReportPath = "C:\SSLReports"
+$Today = Get-Date -Format "yyyy-MM-dd"
+$CsvFile = "$ReportPath\SSL_Report_$Today.csv"
+
+# Email (optional)
+$SendEmail = $true
+$SmtpServer = "smtp.server.com"
+$From = "monitor@company.com"
+$To = "it@company.com"
+
+# ==============================
+# CREATE REPORT FOLDER
+# ==============================
+
+if (!(Test-Path $ReportPath)) {
+    New-Item -ItemType Directory -Path $ReportPath | Out-Null
+}
+
+# ==============================
+# CREATE EVENT SOURCE
+# ==============================
+
+if (-not [System.Diagnostics.EventLog]::SourceExists("SSLMonitor")) {
+    New-EventLog -LogName Application -Source "SSLMonitor"
+}
+
+# ==============================
+# FUNCTION: Get Certificate
+# ==============================
+
+function Get-SSLCert {
+    param ($Host, $Port)
+
+    try {
+        $tcp = New-Object Net.Sockets.TcpClient($Host,$Port)
+        $ssl = New-Object Net.Security.SslStream($tcp.GetStream(),$false,({$true}))
+        $ssl.AuthenticateAsClient($Host)
+        $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 $ssl.RemoteCertificate
+        $tcp.Close()
+        return $cert
+    }
+    catch {
+        return $null
+    }
+}
+
+# ==============================
+# MAIN
+# ==============================
+
+$Results = @()
+$Alerts = @()
+
+foreach ($ep in $Endpoints) {
+
+    $cert = Get-SSLCert -Host $ep.Host -Port $ep.Port
+
+    if ($cert -eq $null) {
+
+        Write-EventLog -LogName Application -Source SSLMonitor `
+        -EntryType Error -EventId 1001 `
+        -Message "Could not retrieve certificate from $($ep.Name) ($($ep.Host):$($ep.Port))"
+
+        $Results += [PSCustomObject]@{
+            Name = $ep.Name
+            Host = $ep.Host
+            Port = $ep.Port
+            Status = "Connection Failed"
+            ExpiryDate = ""
+            DaysLeft = ""
+        }
+
+        continue
+    }
+
+    $DaysLeft = ($cert.NotAfter - (Get-Date)).Days
+
+    $Status = "OK"
+
+    if ($DaysLeft -le 0) {
+        $Status = "EXPIRED"
+        $Alerts += "$($ep.Name) is EXPIRED"
+        Write-EventLog -LogName Application -Source SSLMonitor `
+        -EntryType Error -EventId 1002 `
+        -Message "$($ep.Name) certificate expired"
+    }
+    elseif ($DaysLeft -le $DaysThreshold) {
+        $Status = "EXPIRING SOON"
+        $Alerts += "$($ep.Name) expires in $DaysLeft days"
+        Write-EventLog -LogName Application -Source SSLMonitor `
+        -EntryType Warning -EventId 1003 `
+        -Message "$($ep.Name) certificate expiring in $DaysLeft days"
+    }
+
+    $Results += [PSCustomObject]@{
+        Name = $ep.Name
+        Host = $ep.Host
+        Port = $ep.Port
+        Status = $Status
+        ExpiryDate = $cert.NotAfter
+        DaysLeft = $DaysLeft
+    }
+}
+
+# ==============================
+# EXPORT CSV
+# ==============================
+
+$Results | Export-Csv -Path $CsvFile -NoTypeInformation -Encoding UTF8
+
+# ==============================
+# EMAIL ALERT
+# ==============================
+
+if ($SendEmail -and $Alerts.Count -gt 0) {
+
+    $Body = $Alerts -join "`n"
+
+    Send-MailMessage `
+        -From $From `
+        -To $To `
+        -Subject "SSL Certificate Alert" `
+        -Body $Body `
+        -SmtpServer $SmtpServer
+}
